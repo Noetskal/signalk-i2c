@@ -1,0 +1,12 @@
+{
+  "name": "signalk-i2c",
+  "version": "0.1.0",
+  "description": "BME680 climate and MPU-9250/6500 motion sensors on the I2C bus: temperature, humidity, pressure, heel, trim and compass heading",
+  "main": "index.js",
+  "keywords": ["signalk-node-server-plugin", "bme680", "mpu9250", "mpu6500", "i2c", "compass"],
+  "signalk": { "displayName": "I2C sensors" },
+  "scripts": { "test": "node --test test/sensors.test.js" },
+  "engines": { "node": ">=20" },
+  "files": ["index.js", "lib", "README.md"],
+  "license": "MIT"
+}

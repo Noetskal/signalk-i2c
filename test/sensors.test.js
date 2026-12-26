@@ -1,0 +1,153 @@
+'use strict'
+const test = require('node:test')
+const assert = require('node:assert')
+const { AttitudeFilter, mounting, leveling, apply } = require('../lib/attitude')
+const { CompassCalibration } = require('../lib/calibration')
+const { parseCalibration, compensate } = require('../lib/bme680')
+const { I2cBus } = require('../lib/i2c')
+const { FakeBus } = require('./support/fake-bus')
+const createPlugin = require('..')
+
+const DEG = Math.PI / 180
+const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg || ''} ${a} != ${b}`)
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// Earth vector (north, east, down) seen from a boat with this attitude (standard aerospace angles).
+function toBody([n, e, d], roll, pitch, yaw) {
+  const [sr, cr, sp, cp, sy, cy] = [roll, pitch, yaw].flatMap((a) => [Math.sin(a), Math.cos(a)])
+  return [
+    cp * cy * n + cp * sy * e - sp * d,
+    (sr * sp * cy - cr * sy) * n + (sr * sp * sy + cr * cy) * e + sr * cp * d,
+    (cr * sp * cy + sr * sy) * n + (cr * sp * sy - sr * cy) * e + cr * cp * d
+  ]
+}
+const accAt = (r, p, y) => toBody([0, 0, -1], r, p, y)
+const magAt = (r, p, y) => toBody([20, 0, 45], r, p, y)
+
+test('static attitude and heading, despite gyro offset', () => {
+  for (const [r, p, y] of [[0, 0, 0], [20, 0, 90], [-25, 5, 200], [10, -8, 359]]) {
+    const f = new AttitudeFilter()
+    const a = [r * DEG, p * DEG, y * DEG]
+    for (let i = 0; i < 25 * 120; i++) f.update({ acc: accAt(...a), gyro: [0.03, -0.02, 0.05], mag: magAt(...a) }, 0.04)
+    near(f.roll / DEG, r, 0.3, 'roll'); near(f.pitch / DEG, p, 0.3, 'pitch')
+    near(Math.cos(f.heading - a[2]), 1, 1e-4, 'heading'); near(f.rate, 0, 0.002, 'rate')
+  }
+})
+
+test('turn to starboard: heading follows without lag, rate is positive', () => {
+  const f = new AttitudeFilter()
+  let yaw = 0; const rate = 6 * DEG
+  for (let i = 0; i < 25 * 30; i++) {
+    f.update({ acc: accAt(0, 0, yaw), gyro: [0, 0, rate], mag: magAt(0, 0, yaw) }, 0.04)
+    yaw += rate * 0.04
+  }
+  near(Math.sin(f.heading - yaw), 0, 1 * DEG, 'heading'); near(f.rate, rate, 0.003, 'rate')
+})
+
+test('rolling follows the gyro when gravity is unusable', () => {
+  const f = new AttitudeFilter()
+  f.update({ acc: accAt(0, 0, 0), gyro: [0, 0, 0], mag: null }, 0)
+  for (let i = 0; i < 25; i++) f.update({ acc: [0, 0, -3], gyro: [20 * DEG, 0, 0], mag: null }, 0.04)
+  near(f.roll / DEG, 20, 0.5); assert.strictEqual(f.heading, null)
+})
+
+test('mounting and leveling', () => {
+  assert.deepStrictEqual(apply(mounting('+X', '+Z'), [1, 2, 3]).map((v) => v + 0), [1, -2, -3])
+  assert.deepStrictEqual(apply(mounting('-Y', '+X'), [1, 2, 3]).map((v) => v + 0), [-2, 3, -1])
+  assert.throws(() => mounting('+X', '-X'))
+  const d = apply(leveling(0.3, -0.2), toBody([0, 0, 1], 0.3, -0.2, 0))
+  near(d[2], 1, 1e-9)
+})
+
+test('compass calibration finds the offset, and needs the full circle', () => {
+  const c = new CompassCalibration()
+  const turn = (from, to) => {
+    for (let y = from; y < to; y += 0.5) {
+      const m = magAt(3 * DEG * Math.sin(y), 0, y * DEG)
+      c.add([m[0] + 30 + Math.sin(y * 7) * 0.4, m[1] - 12, m[2] + 5])
+    }
+  }
+  turn(0, 200); assert.strictEqual(c.check(), false)
+  turn(200, 365); assert.strictEqual(c.check(), true)
+  const { offset } = c.result()
+  near(offset[0], 30, 0.7); near(offset[1], -12, 0.7)
+  const still = new CompassCalibration()
+  for (let i = 0; i < 5000; i++) still.add([20 + Math.sin(i) * 1.5, Math.cos(i * 1.7) * 1.5, 40])
+  assert.strictEqual(still.check(), false)
+})
+
+// Expected values: Bosch BME68x_SensorAPI (floating point) with the same registers.
+test('BME680 compensation matches the Bosch library', () => {
+  const a = Buffer.alloc(25); const b = Buffer.alloc(16)
+  a.writeInt16LE(26370, 1); a.writeInt8(3, 3); a.writeUInt16LE(36382, 5); a.writeInt16LE(-10350, 7); a.writeInt8(88, 9)
+  a.writeInt16LE(7102, 11); a.writeInt16LE(-120, 13); a.writeInt8(44, 15); a.writeInt8(30, 16)
+  a.writeInt16LE(-50, 19); a.writeInt16LE(-2600, 21); a[23] = 30
+  b.set([1010 >> 4, ((1010 & 15) << 4) | (791 & 15), 791 >> 4, 0, 45, 20, 120]); b.writeInt8(-100, 7); b.writeUInt16LE(26125, 8)
+  const cal = parseCalibration(a, b)
+  const [t, p, h] = [490000, 370000, 20000]
+  const d = Buffer.alloc(15)
+  d.set([p >> 12, (p >> 4) & 255, (p & 15) << 4, t >> 12, (t >> 4) & 255, (t & 15) << 4], 2); d.writeUInt16BE(h, 8)
+  const r = compensate(cal, d)
+  near(r.temperature, 22.64 + 273.15, 0.01); near(r.pressure, 97088, 1); near(r.humidity, 0.3608, 0.0005)
+})
+
+test('I2C helper reports a missing or wrong device', async () => {
+  const missing = new I2cBus('/dev/does-not-exist')
+  await assert.rejects(missing.read(0x68, 0, 1), /does-not-exist: No such file/)
+  const wrong = new I2cBus('/dev/null')
+  await assert.rejects(wrong.read(0x68, 0, 1), /Inappropriate ioctl/)
+  wrong.close()
+  const noPython = new I2cBus('/dev/null', 'python-missing')
+  await assert.rejects(noPython.read(0x68, 0, 1), /not installed/)
+})
+
+function start(bus, settings) {
+  const app = { data: {}, status: '', saved: null, errors: [],
+    handleMessage: (id, d) => d.updates[0].values.forEach((v) => { app.data[v.path] = v.value }),
+    setPluginStatus: (s) => { app.status = s }, setPluginError: (s) => { app.errors.push(s) },
+    savePluginOptions: (o, cb) => { app.saved = structuredClone(o); cb() }, error: () => {} }
+  const plugin = createPlugin(app, { openBus: () => bus })
+  plugin.start(settings)
+  return { app, plugin }
+}
+
+test('plugin with MPU-9250 publishes heel, trim and heading', async () => {
+  const bus = new FakeBus()
+  // Sensor X to the bow, Z up; heading 0, heel 10 degrees to starboard.
+  const flip = (v) => [v[0], -v[1], -v[2]]
+  bus.acc = flip(accAt(10 * DEG, 0, 0)); bus.mag = flip(magAt(10 * DEG, 0, 90 * DEG))
+  const { app, plugin } = start(bus, { motion: { rate: 10 } })
+  await wait(1200); plugin.stop()
+  near(app.data['navigation.attitude'].roll / DEG, 10, 0.3)
+  near(app.data['navigation.headingMagnetic'] / DEG, 90, 1)
+  assert.match(app.status, /MPU-9250 is working, compass not calibrated/)
+  assert.ok('environment.inside.temperature' in app.data)
+  assert.deepStrictEqual(app.errors, [])
+})
+
+test('plugin with MPU-6500 publishes no heading and says so', async () => {
+  const { app, plugin } = start(new FakeBus({ mpu: 0x70, bme: false }), {})
+  await wait(1000); plugin.stop()
+  assert.match(app.status, /BME680 not found/); assert.match(app.status, /MPU-6500 is working, this chip has no compass/)
+  assert.ok(app.data['navigation.attitude']); assert.ok(!('navigation.headingMagnetic' in app.data))
+})
+
+test('set level stores the mounting angle and switches itself off', async () => {
+  const bus = new FakeBus({ bme: false })
+  bus.acc = ((v) => [v[0], -v[1], -v[2]])(accAt(4 * DEG, -3 * DEG, 0))
+  const { app, plugin } = start(bus, { motion: { rate: 10, setLevel: true } })
+  await wait(6500); plugin.stop()
+  near(app.saved.motion.rollOffset, 4, 0.1); near(app.saved.motion.pitchOffset, -3, 0.1)
+  assert.strictEqual(app.saved.motion.setLevel, false)
+  near(app.data['navigation.attitude'].roll, 0, 0.003); near(app.data['navigation.attitude'].pitch, 0, 0.003)
+})
+
+test('calibration run in the plugin', async () => {
+  const bus = new FakeBus({ bme: false }); let y = 0
+  const t = setInterval(() => { y += 4; const m = magAt(0, 0, y * DEG); bus.mag = [m[0] + 25, -(m[1] - 10), -m[2]] }, 20)
+  const { app, plugin } = start(bus, { compass: { calibrate: true } })
+  await wait(5000); clearInterval(t); plugin.stop()
+  assert.match(app.status, /Compass calibrated/)
+  near(app.saved.compass.offset[0], 25, 1); near(app.saved.compass.offset[1], -10, 1)
+  assert.strictEqual(app.saved.compass.calibrate, false)
+})
