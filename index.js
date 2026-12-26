@@ -1,8 +1,11 @@
 'use strict'
 
+const fs = require('fs')
+const path = require('path')
 const { setTimeout: sleep } = require('timers/promises')
 const { I2cBus } = require('./lib/i2c')
 const { Bme680 } = require('./lib/bme680')
+const { AirQuality, WARM_UP_S } = require('./lib/air-quality')
 const { Mpu } = require('./lib/mpu')
 const { AttitudeFilter, mounting, leveling, apply, wrap2pi } = require('./lib/attitude')
 const { CompassCalibration } = require('./lib/calibration')
@@ -10,6 +13,8 @@ const { CompassCalibration } = require('./lib/calibration')
 const DEG = Math.PI / 180
 const SAMPLE_MS = 40
 const RETRY_MS = 10000
+const GAS_INTERVAL_S = 60
+const SAVE_INTERVAL_S = 3600
 const CALIBRATION_TIMEOUT_S = 900
 const AXES = ['+X', '-X', '+Y', '-Y', '+Z', '-Z']
 
@@ -33,7 +38,8 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
           enabled: { type: 'boolean', title: 'Enabled', default: true },
           interval: { type: 'number', title: 'Interval in seconds', default: 10, minimum: 1 },
           zone: { type: 'string', title: 'Zone for temperature and humidity', description: 'Published as environment.<zone>', default: 'inside' },
-          temperatureOffset: { type: 'number', title: 'Temperature correction in °C', description: 'Next to the Pi the sensor reads too high, for example -3', default: 0 }
+          temperatureOffset: { type: 'number', title: 'Temperature correction in °C', description: 'Next to the Pi the sensor reads too high, for example -3', default: 0 },
+          airQuality: { type: 'boolean', title: 'Measure air quality', description: 'Compares with the cleanest air of the last days. First value after 30 minutes', default: true }
         }
       },
       motion: {
@@ -112,18 +118,38 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
   async function climate(me, bus, options) {
     const o = options.climate
     if (!o.enabled) return
+    const air = new AirQuality(loadBaseline())
+    let lastGas = null
+    let lastSave = seconds()
+    publishMeta(o)
     while (!me.stopped) {
       const sensor = await find(me, bus, Bme680, 'climate', 'BME680')
       try {
         await sensor?.init()
         while (!me.stopped) {
-          const d = await sensor.read()
-          publish([
+          const now = seconds()
+          const gas = o.airQuality && (lastGas === null || now - lastGas >= GAS_INTERVAL_S)
+          const d = await sensor.read({ gas })
+          const values = [
             [`environment.${o.zone}.temperature`, round(d.temperature + o.temperatureOffset, 2)],
             [`environment.${o.zone}.relativeHumidity`, round(d.humidity, 3)],
             ['environment.outside.pressure', Math.round(d.pressure)]
-          ])
-          status(me, 'climate', 'BME680 is working')
+          ]
+          if (gas) {
+            if (d.gasResistance !== null) {
+              const quality = air.update(d.gasResistance, lastGas === null ? 0 : now - lastGas)
+              values.push([`environment.${o.zone}.gasResistance`, Math.round(d.gasResistance)])
+              values.push([`environment.${o.zone}.airQuality`, quality && round(quality, 2)])
+            }
+            lastGas = now
+            if (air.baseline && now - lastSave >= SAVE_INTERVAL_S) {
+              lastSave = now
+              saveBaseline(air.baseline)
+            }
+          }
+          publish(values)
+          status(me, 'climate', o.airQuality && air.age < WARM_UP_S
+            ? 'BME680 is working, air quality follows after 30 minutes' : 'BME680 is working')
           await sleep(o.interval * 1000, undefined, { ref: false })
         }
       } catch (err) {
@@ -247,6 +273,36 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
     return text
   }
 
+  // The value for clean air survives a restart.
+  function baselineFile() { return path.join(app.getDataDirPath(), 'air-quality.json') }
+
+  function loadBaseline() {
+    try {
+      return JSON.parse(fs.readFileSync(baselineFile(), 'utf8')).baseline
+    } catch {
+      return null
+    }
+  }
+
+  function saveBaseline(baseline) {
+    fs.writeFile(baselineFile(), JSON.stringify({ baseline }), (err) => {
+      if (err) app.error(`Air quality reference not saved: ${err.message}`)
+    })
+  }
+
+  // These two paths are not part of the Signal K specification, so describe them.
+  function publishMeta(o) {
+    if (!o.airQuality) return
+    app.handleMessage(plugin.id, {
+      updates: [{
+        meta: [
+          { path: `environment.${o.zone}.airQuality`, value: { units: 'ratio', displayName: 'Air quality', description: 'Compared with the cleanest air of the last days, 1 is best' } },
+          { path: `environment.${o.zone}.gasResistance`, value: { units: 'ohm', displayName: 'Gas resistance', description: 'BME680 gas sensor, lower means more vapours' } }
+        ]
+      }]
+    })
+  }
+
   function save(options) {
     app.savePluginOptions(options, (err) => {
       if (err) app.error(`Settings not saved: ${err.message}`)
@@ -262,6 +318,7 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
   return plugin
 }
 
+const seconds = () => Number(process.hrtime.bigint()) / 1e9
 const round = (v, digits) => Number(v.toFixed(digits))
 const transpose = (m) => m[0].map((_, i) => m.map((row) => row[i]))
 

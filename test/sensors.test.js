@@ -3,7 +3,11 @@ const test = require('node:test')
 const assert = require('node:assert')
 const { AttitudeFilter, mounting, leveling, apply } = require('../lib/attitude')
 const { CompassCalibration } = require('../lib/calibration')
-const { parseCalibration, compensate } = require('../lib/bme680')
+const { parseCalibration, compensate, heaterResistance, gasResistance } = require('../lib/bme680')
+const { AirQuality } = require('../lib/air-quality')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
 const { I2cBus } = require('../lib/i2c')
 const { FakeBus } = require('./support/fake-bus')
 const createPlugin = require('..')
@@ -83,12 +87,32 @@ test('BME680 compensation matches the Bosch library', () => {
   a.writeInt16LE(7102, 11); a.writeInt16LE(-120, 13); a.writeInt8(44, 15); a.writeInt8(30, 16)
   a.writeInt16LE(-50, 19); a.writeInt16LE(-2600, 21); a[23] = 30
   b.set([1010 >> 4, ((1010 & 15) << 4) | (791 & 15), 791 >> 4, 0, 45, 20, 120]); b.writeInt8(-100, 7); b.writeUInt16LE(26125, 8)
-  const cal = parseCalibration(a, b)
+  b.writeInt16LE(-15000, 10); b.writeInt8(-30, 12); b.writeInt8(18, 13)
+  const cal = parseCalibration(a, b, Buffer.from([40, 0, 0x10, 0, 0x30]))
   const [t, p, h] = [490000, 370000, 20000]
   const d = Buffer.alloc(15)
   d.set([p >> 12, (p >> 4) & 255, (p & 15) << 4, t >> 12, (t >> 4) & 255, (t & 15) << 4], 2); d.writeUInt16BE(h, 8)
   const r = compensate(cal, d)
   near(r.temperature, 22.64 + 273.15, 0.01); near(r.pressure, 97088, 1); near(r.humidity, 0.3608, 0.0005)
+
+  assert.strictEqual(heaterResistance(cal, 320, 22), 115)
+  const gas = (adc, range, at) => { const e = Buffer.alloc(17); e[at] = adc >> 2; e[at + 1] = ((adc & 3) << 6) | 0x30 | range; return e }
+  near(gasResistance(cal, gas(700, 5, 13)) / 217745.8, 1, 1e-5)
+  near(gasResistance(cal, gas(300, 7, 13)) / 74801.7, 1, 1e-5)
+  near(gasResistance({ ...cal, bme688: true }, gas(700, 5, 15)) / 1757939.9, 1, 1e-5)
+  assert.strictEqual(gasResistance(cal, Buffer.alloc(17)), null)
+})
+
+test('air quality: warm-up, bad air, slow forgetting', () => {
+  const q = new AirQuality()
+  for (let i = 0; i < 29; i++) assert.strictEqual(q.update(50000, 60), null)
+  q.update(100000, 60)
+  near(q.update(100000, 60), 1, 1e-9)
+  near(q.update(40000, 60), 0.4, 0.01)
+  for (let i = 0; i < 60 * 24; i++) q.update(40000, 60)
+  near(q.update(40000, 60), 0.44, 0.03, 'after a day')
+  const restored = new AirQuality(100000)
+  near(restored.update(50000, 1800), 0.5, 0.01, 'restored')
 })
 
 test('I2C helper reports a missing or wrong device', async () => {
@@ -103,8 +127,9 @@ test('I2C helper reports a missing or wrong device', async () => {
 
 function start(bus, settings) {
   const app = { data: {}, status: '', saved: null, errors: [],
-    handleMessage: (id, d) => d.updates[0].values.forEach((v) => { app.data[v.path] = v.value }),
+    handleMessage: (id, d) => d.updates[0].values?.forEach((v) => { app.data[v.path] = v.value }),
     setPluginStatus: (s) => { app.status = s }, setPluginError: (s) => { app.errors.push(s) },
+    getDataDirPath: () => fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-i2c-')),
     savePluginOptions: (o, cb) => { app.saved = structuredClone(o); cb() }, error: () => {} }
   const plugin = createPlugin(app, { openBus: () => bus })
   plugin.start(settings)
@@ -122,6 +147,7 @@ test('plugin with MPU-9250 publishes heel, trim and heading', async () => {
   near(app.data['navigation.headingMagnetic'] / DEG, 90, 1)
   assert.match(app.status, /MPU-9250 is working, compass not calibrated/)
   assert.ok('environment.inside.temperature' in app.data)
+  assert.ok(app.data['environment.inside.gasResistance'] > 0); assert.strictEqual(app.data['environment.inside.airQuality'], null)
   assert.deepStrictEqual(app.errors, [])
 })
 

@@ -8,7 +8,7 @@ class FakeBus {
     this.regs = {}
     if (mpu) this.regs[0x68] = Object.assign(new Uint8Array(256), { 0x75: mpu })
     if (mpu && mpu !== 0x70) this.regs[0x0c] = Object.assign(new Uint8Array(256), { 0: 0x48, 2: 1, 0x10: 128, 0x11: 128, 0x12: 128 })
-    if (bme) this.regs[0x77] = Object.assign(new Uint8Array(256), { 0xd0: 0x61, 0x1d: 0x80 })
+    if (bme) this.regs[0x77] = Object.assign(new Uint8Array(256), { 0xd0: 0x61, 0x1d: 0x80, 0x2a: 128, 0x2b: 0x35 })
   }
   async read(addr, reg, len) {
     if (this.failure) throw this.failure

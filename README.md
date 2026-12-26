@@ -4,7 +4,7 @@ Signal K plugin for I2C sensors on a MacArthur HAT (or any other I2C bus on Linu
 
 | Sensor | Signal K paths |
 |---|---|
-| BME680 / BME688 | `environment.inside.temperature`, `environment.inside.relativeHumidity`, `environment.outside.pressure` |
+| BME680 / BME688 | `environment.inside.temperature`, `environment.inside.relativeHumidity`, `environment.outside.pressure`, `environment.inside.airQuality`, `environment.inside.gasResistance` |
 | MPU-9250 / MPU-9255 | `navigation.attitude` (heel and trim), `navigation.headingMagnetic`, `navigation.rateOfTurn` |
 | MPU-6500 | `navigation.attitude` only, this chip has **no compass** |
 
@@ -38,7 +38,9 @@ Repeat step 3 when the sensor is moved or when metal or loudspeakers near it cha
 ## Limits
 
 - The calibration removes constant magnetic offsets (hard iron). The offset along the vertical axis cannot be found by turning on the water, so the heading error grows with heel.
-- The BME680 gas sensor is not used. Its heater would warm the temperature reading.
+- `airQuality` is a comparison, not an official index: 1 means as clean as the cleanest air of the last days. It cannot tell gases apart. The first value appears 30 minutes after each start, and it becomes meaningful after a few days. Humidity affects it too.
+- **`airQuality` is no gas alarm.** It does not replace a detector for carbon monoxide or LPG.
+- The gas sensor has to be heated. To keep the temperature reading clean, this happens only once a minute, after the other values are taken. It can be switched off.
 - Not a certified heading sensor. Do not rely on it alone, and do not steer an autopilot with it.
 
 License: MIT
