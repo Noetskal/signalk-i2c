@@ -50,7 +50,6 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
           rate: { type: 'number', title: 'Updates per second', default: 2, minimum: 0.2, maximum: 10 },
           bow: { type: 'string', title: 'Sensor axis to the bow', description: 'The axes are printed on the sensor board', enum: AXES, default: '+X' },
           up: { type: 'string', title: 'Sensor axis up', enum: AXES, default: '+Z' },
-          setLevel: { type: 'boolean', title: 'Set level now', description: 'Tick and save while the boat lies level. Switches itself off again', default: false },
           rollOffset: { type: 'number', title: 'Measured heel when level, in degrees', default: 0 },
           pitchOffset: { type: 'number', title: 'Measured trim when level, in degrees', default: 0 }
         }
@@ -60,7 +59,6 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
         title: 'Compass (MPU-9250 only)',
         properties: {
           enabled: { type: 'boolean', title: 'Enabled', default: true },
-          calibrate: { type: 'boolean', title: 'Calibrate now', description: 'Tick and save, then motor slowly through a bit more than one full circle in calm water. Switches itself off again', default: false },
           headingOffset: { type: 'number', title: 'Heading correction in degrees', default: 0 },
           offset: { type: 'array', title: 'Calibration result (magnetic offset in µT)', items: { type: 'number' }, default: [0, 0, 0] }
         }
@@ -70,7 +68,8 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
 
   plugin.start = function (settings) {
     const options = withDefaults(plugin.schema, settings)
-    const me = { stopped: false, status: {}, bus: null }
+    // calibration: the running or last one. live: current values for the panel.
+    const me = { options, stopped: false, status: {}, bus: null, live: null, climate: null, calibration: null, level: null }
     run = me
     loop(me, options).catch((err) => app.setPluginError(err.message))
   }
@@ -148,12 +147,20 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
             }
           }
           publish(values)
+          me.climate = {
+            temperature: round(d.temperature + o.temperatureOffset - 273.15, 1),
+            humidity: Math.round(d.humidity * 100),
+            pressure: round(d.pressure / 100, 1),
+            airQuality: gas ? values.find(([p]) => p.endsWith('.airQuality'))?.[1] ?? null : me.climate?.airQuality ?? null,
+            airReadyIn: o.airQuality ? Math.max(0, Math.ceil((WARM_UP_S - air.age) / 60)) : null
+          }
           status(me, 'climate', o.airQuality && air.age < WARM_UP_S
             ? 'BME680 is working, air quality follows after 30 minutes' : 'BME680 is working')
           await sleep(o.interval * 1000, undefined, { ref: false })
         }
       } catch (err) {
         if (me.stopped || bus.failure) throw err
+        me.climate = null
         status(me, 'climate', `BME680: ${err.message}`)
         await sleep(RETRY_MS, undefined, { ref: false })
       }
@@ -170,6 +177,9 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
         await sensor?.init()
         if (!me.stopped) await measure(me, options, sensor, mount)
       } catch (err) {
+        if (me.stopped) throw err
+        me.live = null
+        if (me.calibration?.active) endCalibration(me, false, 'The connection to the sensor was lost')
         if (me.stopped || bus.failure) throw err
         status(me, 'motion', `${sensor.model}: ${err.message}`)
         publish([['navigation.attitude', null], ['navigation.headingMagnetic', null], ['navigation.rateOfTurn', null]])
@@ -184,12 +194,9 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
     const useCompass = sensor.hasCompass && c.enabled
     const filter = new AttitudeFilter()
     let level = leveling(o.rollOffset * DEG, o.pitchOffset * DEG)
-    let calibration = null
-    if (c.calibrate && useCompass) calibration = new CompassCalibration()
     let last = null
     let lastPublished = 0
     let age = 0
-    let nextCheck = 0
 
     const text = !sensor.hasCompass
       ? `${sensor.model} is working, this chip has no compass`
@@ -210,15 +217,15 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
       filter.update({
         acc: boat(raw.acc),
         gyro: boat(raw.gyro),
-        mag: mag && mag.map((v, i) => v - c.offset[i])
+        // While calibrating, the old offset would teach the filter a wrong gyro offset.
+        mag: mag && !me.calibration?.active && mag.map((v, i) => v - c.offset[i])
       }, dt)
 
-      if (o.setLevel && age > 5 && filter.down) {
+      if (me.level && age > 5 && filter.down) {
         // Combine with the correction already in use: measure without it.
         const plain = apply(transpose(level), filter.down)
         o.rollOffset = round(Math.atan2(plain[1], plain[2]) / DEG, 2)
         o.pitchOffset = round(Math.asin(-plain[0]) / DEG, 2)
-        o.setLevel = false
         // The magnetic offset belongs to the old axes, so turn it along.
         const next = leveling(o.rollOffset * DEG, o.pitchOffset * DEG)
         c.offset = apply(next, apply(transpose(level), c.offset)).map((v) => round(v, 2))
@@ -226,20 +233,37 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
         save(options)
         filter.down = null
         filter.magnetic = false
+        me.level.resolve()
+        me.level = null
       }
 
+      const calibration = me.calibration?.active ? me.calibration : null
       if (calibration && mag && filter.down) {
-        calibration.add(mag)
-        if (age >= nextCheck) {
-          nextCheck = age + 1
-          const done = calibration.check()
-          status(me, 'motion', `Compass calibration: ${Math.round(calibration.progress * 100)} % of the directions`)
-          if (done || age > CALIBRATION_TIMEOUT_S) {
-            status(me, 'motion', finishCalibration(calibration, done, options))
-            calibration = null
+        calibration.fit.add(mag)
+        if (seconds() >= calibration.nextCheck) {
+          calibration.nextCheck = seconds() + 1
+          const done = calibration.fit.check()
+          status(me, 'motion', 'Compass calibration is running')
+          if (done) {
+            const { offset, error } = calibration.fit.fit
+            c.offset = offset.map((v) => round(v, 2))
+            calibration.deviation = Math.max(1, Math.round(error / DEG))
+            endCalibration(me, true, `Compass calibrated, deviation about ${calibration.deviation}°`)
+            save(options)
             filter.magnetic = false
+          } else if (seconds() - calibration.started > CALIBRATION_TIMEOUT_S) {
+            endCalibration(me, false, 'No usable full circle within 15 minutes')
           }
         }
+      }
+
+      me.live = {
+        model: sensor.model,
+        hasCompass: sensor.hasCompass,
+        roll: filter.down && round(filter.roll / DEG, 1),
+        pitch: filter.down && round(filter.pitch / DEG, 1),
+        heading: filter.heading !== null && !me.calibration?.active
+          ? round(wrap2pi(filter.heading + c.headingOffset * DEG) / DEG, 1) : null
       }
 
       if (filter.down && started - lastPublished >= 1000 / o.rate) {
@@ -248,7 +272,7 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
           ['navigation.attitude', { roll: round(filter.roll, 4), pitch: round(filter.pitch, 4), yaw: null }]
         ]
         // Without a compass the gyro drift around the vertical axis stays unknown.
-        if (filter.heading !== null && !calibration) {
+        if (filter.heading !== null && !me.calibration?.active) {
           values.push(['navigation.rateOfTurn', round(filter.rate, 5)])
           values.push(['navigation.headingMagnetic', round(wrap2pi(filter.heading + c.headingOffset * DEG), 4)])
         }
@@ -258,19 +282,65 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
     }
   }
 
-  function finishCalibration(calibration, done, options) {
-    options.compass.calibrate = false
-    let text
-    try {
-      if (!done) throw new Error('no usable full circle within 15 minutes')
-      const { offset, error } = calibration.result()
-      options.compass.offset = offset.map((v) => round(v, 2))
-      text = `Compass calibrated, deviation about ${Math.max(1, Math.round(error / DEG))}°`
-    } catch (err) {
-      text = `Compass calibration failed: ${err.message}. Previous values stay in use`
+  function endCalibration(me, ok, message) {
+    Object.assign(me.calibration, { active: false, ok, message })
+    status(me, 'motion', ok ? message : `Compass calibration stopped: ${message}. Previous values stay in use`)
+  }
+
+  // Data for the panel (public/remoteEntry.js), also while the plugin is disabled.
+  function snapshot() {
+    const me = run
+    if (!me) return { enabled: false, options: withDefaults(plugin.schema, app.readPluginOptions?.()?.configuration) }
+    const c = me.calibration
+    return {
+      enabled: true,
+      options: me.options,
+      live: me.live,
+      climate: me.climate,
+      calibration: c && {
+        active: c.active,
+        ok: c.ok,
+        message: c.message,
+        deviation: c.deviation,
+        remaining: Math.max(0, Math.round(c.started + CALIBRATION_TIMEOUT_S - seconds())),
+        ...c.fit.view()
+      }
     }
-    save(options)
-    return text
+  }
+
+  plugin.registerWithRouter = function (router) {
+    const post = (path, action) => router.post(path, async (req, res) => {
+      // Requiring JSON keeps other websites from posting forms to these routes.
+      if (!req.is('application/json')) return res.status(415).json({ message: 'JSON required' })
+      if (!run?.live) return res.status(503).json({ message: 'The motion sensor is not running' })
+      try {
+        await action(run)
+        res.json(snapshot())
+      } catch (err) {
+        res.status(409).json({ message: err.message })
+      }
+    })
+    router.get('/schema', (req, res) => res.json(plugin.schema))
+    router.get('/state', (req, res) => res.json(snapshot()))
+    post('/calibration/start', (me) => {
+      if (!me.live.hasCompass) throw new Error(`The ${me.live.model} has no compass`)
+      if (!me.options.compass.enabled) throw new Error('The compass is switched off in the settings')
+      me.calibration = { active: true, fit: new CompassCalibration(), started: seconds(), nextCheck: 0 }
+    })
+    post('/calibration/cancel', (me) => {
+      if (me.calibration?.active) endCalibration(me, false, 'Cancelled')
+    })
+    post('/level', (me) => {
+      if (me.calibration?.active) throw new Error('Finish the compass calibration first')
+      if (me.level) throw new Error('Already in progress')
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          me.level = null
+          reject(new Error('The sensor did not answer'))
+        }, 10000)
+        me.level = { resolve: () => { clearTimeout(timer); resolve() } }
+      })
+    })
   }
 
   // The value for clean air survives a restart.

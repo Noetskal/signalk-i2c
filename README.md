@@ -28,12 +28,14 @@ Then enable **I2C sensors** in the plugin configuration of Signal K.
 
 ## Setup
 
-1. Set **Sensor axis to the bow** and **Sensor axis up** to match how the board is mounted.
-2. While the boat lies level, tick **Set level now** and save.
-3. MPU-9250 only: in calm water, tick **Calibrate now**, save, and motor slowly through a bit more than one full circle. The plugin status shows the progress and the result.
+The plugin configuration shows a panel with live values, heel and trim, a compass and all settings. Enable the plugin first, the buttons need a running sensor.
+
+1. Set **Sensor axis to the bow** and **Sensor axis up** and save. The drawing under **Sensor position** shows how the arrows printed on the board must point.
+2. While the boat lies level, press **Set level now**.
+3. MPU-9250 only: in calm water, press **Calibrate now** and motor slowly through a bit more than one full circle. The ring turns green for every direction that is covered. When the circle is complete, the result is saved and the panel shows how good it is.
 4. Compare the heading with a known bearing and enter the difference as **Heading correction**.
 
-Repeat step 3 when the sensor is moved or when metal or loudspeakers near it change. If you change the sensor axes, repeat steps 2 to 4.
+Repeat step 3 when the sensor is moved or when metal or loudspeakers near it change. If you change the sensor axes or the level, calibrate the compass again.
 
 ## Limits
 

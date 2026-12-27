@@ -158,22 +158,68 @@ test('plugin with MPU-6500 publishes no heading and says so', async () => {
   assert.ok(app.data['navigation.attitude']); assert.ok(!('navigation.headingMagnetic' in app.data))
 })
 
-test('set level stores the mounting angle and switches itself off', async () => {
+// Calls a panel route the way Express would.
+async function request(plugin, method, route, type = 'application/json') {
+  const routes = {}
+  plugin.registerWithRouter({ get: (p, f) => { routes['GET ' + p] = f }, post: (p, f) => { routes['POST ' + p] = f } })
+  let code = 200; let body
+  const res = { status: (c) => { code = c; return res }, json: (b) => { body = structuredClone(b) } }
+  await routes[`${method} ${route}`]({ is: (t) => t === type }, res)
+  return { code, body }
+}
+
+test('panel: set level stores the mounting angle', async () => {
   const bus = new FakeBus({ bme: false })
   bus.acc = ((v) => [v[0], -v[1], -v[2]])(accAt(4 * DEG, -3 * DEG, 0))
-  const { app, plugin } = start(bus, { motion: { rate: 10, setLevel: true } })
-  await wait(6500); plugin.stop()
+  const { app, plugin } = start(bus, { motion: { rate: 10 } })
+  assert.strictEqual((await request(plugin, 'POST', '/level')).code, 503) // sensor not ready yet
+  await wait(500)
+  assert.strictEqual((await request(plugin, 'POST', '/level', 'text/plain')).code, 415)
+  assert.strictEqual((await request(plugin, 'POST', '/level')).code, 200)
   near(app.saved.motion.rollOffset, 4, 0.1); near(app.saved.motion.pitchOffset, -3, 0.1)
-  assert.strictEqual(app.saved.motion.setLevel, false)
-  near(app.data['navigation.attitude'].roll, 0, 0.003); near(app.data['navigation.attitude'].pitch, 0, 0.003)
+  await wait(500)
+  const { live } = (await request(plugin, 'GET', '/state')).body
+  near(live.roll, 0, 0.2); near(live.pitch, 0, 0.2)
+  near(app.data['navigation.attitude'].roll, 0, 0.003)
+  plugin.stop()
+  assert.strictEqual((await request(plugin, 'GET', '/state')).body.enabled, false)
 })
 
-test('calibration run in the plugin', async () => {
+test('panel: calibration shows the covered directions and stores the result', async () => {
   const bus = new FakeBus({ bme: false }); let y = 0
-  const t = setInterval(() => { y += 4; const m = magAt(0, 0, y * DEG); bus.mag = [m[0] + 25, -(m[1] - 10), -m[2]] }, 20)
-  const { app, plugin } = start(bus, { compass: { calibrate: true } })
-  await wait(5000); clearInterval(t); plugin.stop()
-  assert.match(app.status, /Compass calibrated/)
+  let rate = 0; let last = Date.now()
+  const turn = () => { const now = Date.now(); y += rate * (now - last) / 1000; last = now; bus.gyro = [0, 0, -rate]; const m = magAt(0, 0, y * DEG); bus.mag = [m[0] + 25, -(m[1] - 10), -m[2]] }
+  turn()
+  const { app, plugin } = start(bus, {})
+  await wait(500)
+  let state = (await request(plugin, 'POST', '/calibration/start')).body
+  assert.strictEqual(state.calibration.active, true); assert.strictEqual(state.calibration.covered.length, 12)
+  assert.strictEqual((await request(plugin, 'POST', '/level')).code, 409)
+  state = (await request(plugin, 'POST', '/calibration/cancel')).body
+  assert.strictEqual(state.calibration.active, false); assert.strictEqual(state.calibration.ok, false); assert.strictEqual(app.saved, null)
+
+  await request(plugin, 'POST', '/calibration/start')
+  rate = 90; const t = setInterval(turn, 10)
+  await wait(5500); rate = 0; await wait(300); clearInterval(t)
+  state = (await request(plugin, 'GET', '/state')).body
+  plugin.stop()
+  assert.strictEqual(state.calibration.ok, true); assert.ok(state.calibration.covered.every(Boolean)); assert.ok(state.calibration.deviation <= 3)
   near(app.saved.compass.offset[0], 25, 1); near(app.saved.compass.offset[1], -10, 1)
-  assert.strictEqual(app.saved.compass.calibrate, false)
+  near(state.live.heading, y % 360, 3, 'heading right after the calibration')
+})
+
+test('calibration: the ring matches the heading', () => {
+  const c = new CompassCalibration()
+  for (let y = -10; y < 100; y += 0.5) { const m = magAt(0, 0, y * DEG); c.add([m[0] + 30, m[1] - 12, m[2]]) }
+  c.check()
+  assert.deepStrictEqual(c.view().covered.map(Number), [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+})
+
+test('panel loads as a Module Federation container', async () => {
+  const window = {}
+  new Function('window', fs.readFileSync(path.join(__dirname, '../public/remoteEntry.js'), 'utf8'))(window)
+  const React = {}
+  window.signalk_i2c.init({ react: { '19.0.0': { get: async () => () => React } } })
+  const module = (await window.signalk_i2c.get('./PluginConfigurationPanel'))()
+  assert.strictEqual(typeof module.default, 'function')
 })
