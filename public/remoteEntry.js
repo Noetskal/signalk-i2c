@@ -156,6 +156,8 @@
         }
         group[path[path.length - 1]] = v
       }
+      // A new sensor position or correction makes the old GPS result useless.
+      if ('motion.bow' in edits || 'motion.up' in edits || 'compass.headingOffset' in edits) next.compass.gpsCorrected = ''
       if (next.motion.bow[1] === next.motion.up[1]) return setMessage({ text: 'The two sensor axes must be different.', look: 'bad' })
       props.save(next)
       setEdits({})
@@ -318,8 +320,21 @@
           ? 'Usable. A slower circle in calmer water may improve it.' : 'Not good. Move the sensor away from metal, loudspeakers and power cables, then repeat.'), deviation <= 3 ? 'good' : 'warn')),
         calibration && !calibration.ok && h('div', { key: 'f' }, notice(calibration.message + '. The previous values stay in use.', 'warn')),
         h('p', { key: 't', style: { marginTop: 10 } }, 'To calibrate, set the level first. Then motor slowly through a bit more than one full circle in calm water.'),
+        stored && gpsText(),
         h('div', { key: 'a', style: S.actions }, button(stored ? 'Calibrate again' : 'Calibrate now', function () { act('/calibration/start') }, 'primary'))
       ]
+    }
+    function gpsText () {
+      if (!data.gps) return null
+      var c = options.compass
+      var state = {
+        'no-gps': 'Waiting for GPS.',
+        slow: 'Continues above 3 knots.',
+        measuring: 'Measuring. It needs straight stretches in opposite directions within an hour.'
+      }[data.gps.state] || ''
+      return h('p', { key: 'g', style: { marginTop: 10 } },
+        h('strong', null, 'GPS correction: '),
+        data.gps.corrected ? c.headingOffset + '°, updated ' + new Date(data.gps.corrected).toLocaleString() + '. ' : 'none found yet. ', state)
     }
     function compassView () {
       if (!live) return h('div', { style: S.meta }, 'No data from the motion sensor')
@@ -330,7 +345,7 @@
 
     // Settings, built from the plugin's schema
     function field (group, key, f) {
-      if (f.type === 'array') return null
+      if (f.type === 'array' || key === 'gpsCorrected') return null
       var name = group ? group + '.' + key : key
       var v = group ? value(group, key) : name in edits ? edits[name] : options[key]
       var common = { name: name, disabled: calibrating }
