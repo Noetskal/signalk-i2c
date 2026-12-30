@@ -3,6 +3,7 @@ const test = require('node:test')
 const assert = require('node:assert')
 const { AttitudeFilter, mounting, leveling, apply } = require('../lib/attitude')
 const { CompassCalibration } = require('../lib/calibration')
+const { GpsCorrection, variation } = require('../lib/gps-correction')
 const { parseCalibration, compensate, heaterResistance, gasResistance } = require('../lib/bme680')
 const { AirQuality } = require('../lib/air-quality')
 const fs = require('fs')
@@ -127,6 +128,7 @@ test('I2C helper reports a missing or wrong device', async () => {
 
 function start(bus, settings) {
   const app = { data: {}, status: '', saved: null, errors: [],
+    getSelfPath: () => undefined,
     handleMessage: (id, d) => d.updates[0].values?.forEach((v) => { app.data[v.path] = v.value }),
     setPluginStatus: (s) => { app.status = s }, setPluginError: (s) => { app.errors.push(s) },
     getDataDirPath: () => fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-i2c-')),
@@ -222,4 +224,70 @@ test('panel loads as a Module Federation container', async () => {
   window.signalk_i2c.init({ react: { '19.0.0': { get: async () => () => React } } })
   const module = (await window.signalk_i2c.get('./PluginConfigurationPanel'))()
   assert.strictEqual(typeof module.default, 'function')
+})
+
+// Boat with 3 m/s through the water. current: m/s north and east, correction: degrees.
+function sail(fit, courses, { correction = 0, current = [0, 0], n = 40, speed = () => 3, pause = 0 } = {}) {
+  let time = 0
+  for (const h of courses) {
+    for (let i = 0; i < n; i++) {
+      const at = h + Math.sin(i * 7.3) * 2
+      const dir = (at + correction) * DEG
+      const v = [speed(h) * Math.cos(dir) + current[0], speed(h) * Math.sin(dir) + current[1]]
+      fit.add(((at + 360) % 360) * DEG, Math.atan2(v[1], v[0]), Math.hypot(...v), time++)
+    }
+    time += pause
+  }
+  return fit.result()
+}
+
+test('GPS correction removes the current, and needs opposite directions', () => {
+  const current = [0.6, -0.8]
+  const angle = (courses, o) => sail(new GpsCorrection(), courses, { current, ...o })
+  assert.strictEqual(angle([40]), null)
+  assert.strictEqual(angle([40, 130]), null)
+  assert.strictEqual(angle([40, 220], { pause: 4000 }), null, 'too long ago')
+  assert.strictEqual(angle([40, 220], { n: 20 }), null, 'too short')
+  for (const correction of [-170, -12, 0, 7.5, 95]) {
+    for (const courses of [[40, 220], [10, 175], [0, 120, 240]]) {
+      const r = angle(courses, { correction })
+      near(r.correction / DEG, correction, 0.5); near(r.current, 1, 0.05)
+    }
+  }
+  near(angle([90, 270], { correction: 5, speed: (h) => h > 180 ? 2.7 : 3 }).correction / DEG, 5, 0.5)
+  near(angle([90, 90, 90, 90, 90, 270], { correction: 5 }).correction / DEG, 5, 0.5)
+})
+
+test('magnetic variation', () => {
+  near(variation({ latitude: 54.3, longitude: 10.1 }, new Date('2026-12-28')) / DEG, 4.4, 0.3)
+  assert.ok(Number.isFinite(variation({ latitude: 54.3, longitude: 10.1 }, new Date('2035-01-01'))))
+})
+
+test('plugin corrects the heading with GPS under way, without any action', async (t) => {
+  const real = process.hrtime.bigint
+  t.mock.method(process.hrtime, 'bigint', () => real() * 25n) // 25 times faster
+  const bus = new FakeBus({ bme: false })
+  bus.acc = [0, 0, 1]
+  const { app, plugin } = start(bus, { compass: { offset: [0.01, 0, 0] } })
+  let gps = {}; app.getSelfPath = (p) => gps[p]
+  const place = { latitude: 54.3, longitude: 10.1 }
+  const go = async (compass, ms) => {
+    gps = {}
+    bus.mag = ((v) => [v[0], -v[1], -v[2]])(magAt(0, 0, compass * DEG))
+    await wait(1500)
+    // The sensor points 8 degrees too far to port, no current.
+    const course = (compass + 8) * DEG + variation(place)
+    const timer = setInterval(() => { gps = {
+      'navigation.position': { value: place }, 'navigation.speedOverGround': { value: 3 },
+      'navigation.courseOverGroundTrue': { value: course, timestamp: String(Math.random()) } } }, 10)
+    await wait(ms); clearInterval(timer)
+  }
+  await go(30, 4000)
+  assert.strictEqual(app.saved, null)
+  assert.strictEqual((await request(plugin, 'GET', '/state')).body.gps.state, 'measuring')
+  await go(210, 4000)
+  near(app.saved.compass.headingOffset, 8, 1)
+  assert.ok(app.saved.compass.gpsCorrected)
+  near((await request(plugin, 'GET', '/state')).body.live.heading, 218, 1.5)
+  plugin.stop()
 })

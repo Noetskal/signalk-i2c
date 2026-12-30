@@ -9,6 +9,7 @@ const { AirQuality, WARM_UP_S } = require('./lib/air-quality')
 const { Mpu } = require('./lib/mpu')
 const { AttitudeFilter, mounting, leveling, apply, wrap2pi } = require('./lib/attitude')
 const { CompassCalibration } = require('./lib/calibration')
+const { GpsCorrection, variation } = require('./lib/gps-correction')
 
 const DEG = Math.PI / 180
 const SAMPLE_MS = 40
@@ -16,6 +17,11 @@ const RETRY_MS = 10000
 const GAS_INTERVAL_S = 60
 const SAVE_INTERVAL_S = 3600
 const CALIBRATION_TIMEOUT_S = 900
+// When GPS is good enough to check the compass
+const GPS_MIN_SPEED = 1.5 // m/s
+const GPS_MAX_TURN = 1.5 // degrees per second, the GPS course lags behind in a turn
+const GPS_STEADY_S = 5
+const GPS_LOST_S = 10
 const AXES = ['+X', '-X', '+Y', '-Y', '+Z', '-Z']
 
 module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {}) {
@@ -59,7 +65,9 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
         title: 'Compass (MPU-9250 only)',
         properties: {
           enabled: { type: 'boolean', title: 'Enabled', default: true },
-          headingOffset: { type: 'number', title: 'Heading correction in degrees', default: 0 },
+          gpsCorrection: { type: 'boolean', title: 'Correct with GPS', description: 'Finds the heading correction by itself while the boat is under way', default: true },
+          headingOffset: { type: 'number', title: 'Heading correction in degrees', description: 'Changed by the plugin while "Correct with GPS" is on', default: 0 },
+          gpsCorrected: { type: 'string', title: 'Last correction with GPS', default: '' },
           offset: { type: 'array', title: 'Calibration result (magnetic offset in µT)', items: { type: 'number' }, default: [0, 0, 0] }
         }
       }
@@ -69,7 +77,7 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
   plugin.start = function (settings) {
     const options = withDefaults(plugin.schema, settings)
     // calibration: the running or last one. live: current values for the panel.
-    const me = { options, stopped: false, status: {}, bus: null, live: null, climate: null, calibration: null, level: null }
+    const me = { options, stopped: false, status: {}, bus: null, live: null, climate: null, calibration: null, gps: null, level: null }
     run = me
     loop(me, options).catch((err) => app.setPluginError(err.message))
   }
@@ -193,6 +201,8 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
     const c = options.compass
     const useCompass = sensor.hasCompass && c.enabled
     const filter = new AttitudeFilter()
+    const gps = useCompass && c.gpsCorrection ? { fit: new GpsCorrection(), steadySince: 0, timestamp: null, state: 'uncalibrated' } : null
+    me.gps = gps
     let level = leveling(o.rollOffset * DEG, o.pitchOffset * DEG)
     let last = null
     let lastPublished = 0
@@ -230,6 +240,8 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
         const next = leveling(o.rollOffset * DEG, o.pitchOffset * DEG)
         c.offset = apply(next, apply(transpose(level), c.offset)).map((v) => round(v, 2))
         level = next
+        gps?.fit.clear()
+        c.gpsCorrected = ''
         save(options)
         filter.down = null
         filter.magnetic = false
@@ -247,15 +259,19 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
           if (done) {
             const { offset, error } = calibration.fit.fit
             c.offset = offset.map((v) => round(v, 2))
+            c.gpsCorrected = ''
             calibration.deviation = Math.max(1, Math.round(error / DEG))
             endCalibration(me, true, `Compass calibrated, deviation about ${calibration.deviation}°`)
             save(options)
             filter.magnetic = false
+            gps?.fit.clear()
           } else if (seconds() - calibration.started > CALIBRATION_TIMEOUT_S) {
             endCalibration(me, false, 'No usable full circle within 15 minutes')
           }
         }
       }
+
+      if (gps && !calibration && filter.heading !== null) correctWithGps(gps, options, filter)
 
       me.live = {
         model: sensor.model,
@@ -282,6 +298,43 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
     }
   }
 
+  // Compares the compass with every new GPS value in the background.
+  function correctWithGps(gps, options, filter) {
+    const c = options.compass
+    const now = seconds()
+    if (Math.abs(filter.rate) > GPS_MAX_TURN * DEG) gps.steadySince = now
+    // Without calibration the error differs in every direction.
+    if (!c.offset.some((v) => v)) { gps.state = 'uncalibrated'; return }
+
+    const course = app.getSelfPath('navigation.courseOverGroundTrue')
+    const speed = app.getSelfPath('navigation.speedOverGround')?.value
+    const position = app.getSelfPath('navigation.position')?.value
+    if (!Number.isFinite(course?.value) || !Number.isFinite(speed) || !Number.isFinite(position?.latitude)) { gps.state = 'no-gps'; return }
+    // Every GPS value counts once, at most one a second. Old values stay in Signal K when GPS fails.
+    if (course.timestamp === gps.timestamp) {
+      if (now - (gps.sampled ?? 0) > GPS_LOST_S) gps.state = 'no-gps'
+      return
+    }
+    if (now - (gps.sampled ?? 0) < 0.9) return
+    gps.timestamp = course.timestamp
+    gps.sampled = now
+    if (speed < GPS_MIN_SPEED) { gps.state = 'slow'; return }
+    gps.state = 'measuring'
+    if (now - gps.steadySince < GPS_STEADY_S) return
+
+    gps.variation ??= variation(position)
+    gps.fit.add(filter.heading, course.value - gps.variation, speed, now)
+    const result = gps.fit.result()
+    if (!result) return
+    // Take over the first result, then only half of the difference, so that one bad trip does little harm.
+    const difference = wrapPi(result.correction - c.headingOffset * DEG) / DEG
+    c.headingOffset = round(wrapPi((c.headingOffset + (c.gpsCorrected ? difference / 2 : difference)) * DEG) / DEG, 1)
+    c.gpsCorrected = new Date().toISOString()
+    app.debug?.(`Heading correction from GPS: ${c.headingOffset} degrees, current ${round(result.current, 1)} m/s`)
+    save(options)
+    gps.fit.clear()
+  }
+
   function endCalibration(me, ok, message) {
     Object.assign(me.calibration, { active: false, ok, message })
     status(me, 'motion', ok ? message : `Compass calibration stopped: ${message}. Previous values stay in use`)
@@ -297,6 +350,7 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
       options: me.options,
       live: me.live,
       climate: me.climate,
+      gps: me.gps && { state: me.gps.state, corrected: me.options.compass.gpsCorrected },
       calibration: c && {
         active: c.active,
         ok: c.ok,
@@ -389,6 +443,7 @@ module.exports = function (app, { openBus = (device) => new I2cBus(device) } = {
 }
 
 const seconds = () => Number(process.hrtime.bigint()) / 1e9
+const wrapPi = (a) => Math.atan2(Math.sin(a), Math.cos(a))
 const round = (v, digits) => Number(v.toFixed(digits))
 const transpose = (m) => m[0].map((_, i) => m.map((row) => row[i]))
 

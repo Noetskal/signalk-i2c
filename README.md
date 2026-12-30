@@ -33,7 +33,13 @@ The plugin configuration shows a panel with live values, heel and trim, a compas
 1. Set **Sensor axis to the bow** and **Sensor axis up** and save. The drawing under **Sensor position** shows how the arrows printed on the board must point.
 2. While the boat lies level, press **Set level now**.
 3. MPU-9250 only: in calm water, press **Calibrate now** and motor slowly through a bit more than one full circle. The ring turns green for every direction that is covered. When the circle is complete, the result is saved and the panel shows how good it is.
-4. Compare the heading with a known bearing and enter the difference as **Heading correction**.
+4. MPU-9250 only: nothing to do for the rest of the heading error. While the boat is under way, the plugin compares the compass with GPS and sets the **Heading correction** by itself.
+
+### Correction with GPS
+
+GPS shows where the boat moves, not where it points. Current and leeway lie in between. The plugin separates them by comparing straight stretches in roughly opposite directions, for example the way out and the way back. It needs about 30 seconds in each direction within one hour, at more than 3 knots. The first result is used at once, later ones are averaged in. If current or boat speed differ a lot between both directions, the result is less accurate or is discarded.
+
+Signal K must provide `navigation.position`, `navigation.courseOverGroundTrue` and `navigation.speedOverGround`. The magnetic variation comes from the World Magnetic Model. The compass must be calibrated first. Switch off **Correct with GPS** to set the correction by hand.
 
 Repeat step 3 when the sensor is moved or when metal or loudspeakers near it change. If you change the sensor axes or the level, calibrate the compass again.
 
